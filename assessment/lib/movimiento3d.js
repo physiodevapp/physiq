@@ -60,6 +60,10 @@ export function poseHuesos(mov, angulo, puntos, todos = []) {
   if (['traslacion', 'apertura', 'rotacion'].includes(mov.tipo)) {
     const d = (angulo - mov.referencia) / 1000;
     if (d && mov.tipo === 'traslacion') añadir(mov.mueve, { desplazar: por(DIRECCIONES[mov.direccion], d) });
+    // Separación por contacto (`separa`: { direccion, tabla: [[valor, mm]…] }): lo que el hueso que se mueve se
+    // aparta, en su propio sistema, para no entrar en el de enfrente en ese valor del test. No es una cifra de
+    // fuente: la calcula tools/modelo-3d/separar-tests.mjs sobre los huesos del modelo (hallazgo H18).
+    if (mov.separa) { const mm = interpolar(mov.separa.tabla, angulo); if (mm) añadir(mov.mueve, { desplazar: por(DIRECCIONES[mov.separa.direccion], mm / 1000) }); }
     const base = todos.find(m => m.id === mov.base.movimiento);
     if (!base) throw new Error(`Movimiento base que no existe: ${mov.base.movimiento}`);
     for (const [h, gs] of Object.entries(poseHuesos(base, mov.base.angulo, puntos, todos))) for (const g of gs) añadir([h], g);
@@ -97,8 +101,29 @@ export function distanciaAlEje(p, puntos, ejePuntos) {
   const { pivote, eje } = ejeDesdePuntos(puntos, ejePuntos), v = resta(p, pivote);
   return largo(resta(v, por(eje, punto(v, eje))));
 }
+// «Patología en 3D» (niveles 1 y 2): con la lesión elegida, el deslizador acaba en la cifra de la rodilla lesionada
+// (una marca del test con fuente leída); sin cifra, o sin lesión, en el final de siempre.
+export function rangoTest(mov, lesion = false) {
+  return lesion && mov.lesion && typeof mov.lesion.valor === 'number' ? [mov.rango[0], mov.lesion.valor] : mov.rango;
+}
+// Lo que se pinta roto: una pieza (`pieza`) o una estructura entera (`piezas`, la esquina posterolateral).
+export const piezasLesion = l => !l ? [] : l.piezas || (l.pieza ? [l.pieza] : []);
+export function valorInicialLesion(mov) { return typeof mov.lesion?.valor === 'number' ? mov.lesion.valor : mov.rango[1]; }
+
 // Direcciones fijas del modelo (glTF: X medial en la rodilla derecha, Y arriba, Z anterior).
-export const DIRECCIONES = { anterior: [0, 0, 1], posterior: [0, 0, -1], medial: [1, 0, 0], lateral: [-1, 0, 0] };
+// Planos del movimiento que prueba cada test (la lista del menú Movimiento se agrupa así).
+export const PLANOS = { sagital: 'Sagital', frontal: 'Frontal (coronal)', transversal: 'Transversal' };
+
+// La lista del menú: primero los movimientos (sin tipo), luego los tests por plano, en el orden de
+// PLANOS y, dentro de cada grupo, en el de los datos. Cada elemento lleva su índice original.
+export function gruposMovimientos(movs) {
+  const conI = movs.map((m, i) => ({ m, i }));
+  const grupos = [{ titulo: 'Movimiento', items: conI.filter(x => !x.m.tipo) }];
+  for (const [k, t] of Object.entries(PLANOS)) grupos.push({ titulo: t, items: conI.filter(x => x.m.tipo && x.m.plano === k) });
+  return grupos.filter(g => g.items.length);
+}
+
+export const DIRECCIONES = { anterior: [0, 0, 1], posterior: [0, 0, -1], medial: [1, 0, 0], lateral: [-1, 0, 0], distal: [0, -1, 0] };
 // Cóndilos tibiales del modelo que hacen de bisagra y de lado que se abre (estrés en valgo: se abre el medial).
 export const CONDILOS = { medial: 'condilo_tibial_medial', lateral: 'condilo_tibial_lateral' };
 // Rodilla derecha (X medial, Z anterior): con la rotación externa la tuberosidad tibial va hacia lateral (−X), que
@@ -107,10 +132,12 @@ export function giroRotacion(mov, grados, puntos) {
   const m = puntos[CONDILOS.medial], l = puntos[CONDILOS.lateral];
   return { pivote: por(suma(m, l), 0.5), eje: [0, 1, 0], grados: -(grados - mov.referencia) };
 }
-export function giroApertura(mov, mm, puntos) {
+// En mm (`unidad: 'mm'`), lo que se separa el lado que se abre a la altura de su cóndilo; en grados (`unidad: '°'`,
+// el varo de Nau 2005), lo que bascula la tibia, sin pasar por medidas del modelo.
+export function giroApertura(mov, valor, puntos) {
   const abre = puntos[CONDILOS[mov.lado]], bisagra = puntos[CONDILOS[mov.lado === 'medial' ? 'lateral' : 'medial']];
   const ancho = Math.abs(abre[0] - bisagra[0]);
-  const t = Math.atan(((mm - mov.referencia) / 1000) / ancho) * 180 / Math.PI;
+  const t = mov.unidad === '°' ? valor - mov.referencia : Math.atan(((valor - mov.referencia) / 1000) / ancho) * 180 / Math.PI;
   // Alrededor de +Z (anterior): el lado medial (+X) baja con giro negativo; el lateral, con giro positivo.
   return { pivote: bisagra, eje: [0, 0, 1], grados: mov.lado === 'medial' ? -t : t };
 }
@@ -157,9 +184,10 @@ export function problemasMovimiento(mov, { puntos = {}, huesos = [], registro = 
   const p = [];
   const apertura = mov.tipo === 'apertura', rotacion = mov.tipo === 'rotacion';
   const traslacion = mov.tipo === 'traslacion' || apertura || rotacion;   // tests sobre un movimiento base
-  const req = ['id', 'nombre', 'articulacion', 'mueve', 'rango', 'referencia', 'fuente', ...(traslacion ? ['base', 'carga'] : ['eje']), ...(traslacion && !rotacion ? ['direccion'] : []), ...(apertura ? ['lado'] : [])];
+  const req = ['id', 'nombre', 'plano', 'articulacion', 'mueve', 'rango', 'referencia', 'fuente', ...(traslacion ? ['base', 'carga'] : ['eje']), ...(traslacion && !rotacion ? ['direccion'] : []), ...(apertura ? ['lado'] : [])];
   for (const k of req) if (mov[k] === undefined || mov[k] === '') p.push(`sin ${k}`);
   if (p.length) return p;
+  if (!PLANOS[mov.plano]) p.push(`plano desconocido: ${mov.plano}`);
   if (mov.tipo && !['traslacion', 'apertura', 'rotacion'].includes(mov.tipo)) p.push(`tipo desconocido: ${mov.tipo}`);
   if (rotacion && (!puntos[CONDILOS.medial] || !puntos[CONDILOS.lateral])) p.push('rotación sin cóndilos tibiales en el modelo');
   if (apertura && (!CONDILOS[mov.lado] || !puntos[CONDILOS.medial] || !puntos[CONDILOS.lateral])) p.push(`apertura sin lado o sin cóndilos en el modelo: ${mov.lado}`);
@@ -181,7 +209,29 @@ export function problemasMovimiento(mov, { puntos = {}, huesos = [], registro = 
     if (!base || base.tipo) p.push(`movimiento base que no existe o no es un giro: ${mov.base.movimiento}`);
     else if (mov.base.angulo < base.rango[0] || mov.base.angulo > base.rango[1]) p.push('ángulo base fuera del rango de su movimiento');
     for (const l of mov.carga) if (!ligamentos.includes(l)) p.push(`carga un ligamento sin inserciones: ${l}`);
+    if (mov.separa) { const xs = (mov.separa.tabla || []).map(x => x[0]);
+      if (!DIRECCIONES[mov.separa.direccion] || xs.length < 2 || xs.some((x, i) => i && x <= xs[i - 1]) || xs[0] !== mov.rango[0] || xs.at(-1) !== mov.rango[1] || mov.separa.tabla.some(x => !(x[1] >= 0)) || interpolar(mov.separa.tabla, mov.referencia) !== 0) p.push('separación mal formada: dirección, tabla ordenada de un extremo al otro del rango y 0 en la referencia'); }
     for (const m of mov.marcas || []) if (typeof m.valor !== 'number' || m.valor < mov.rango[0] || m.valor > mov.rango[1] || !m.texto) p.push('marca mal formada o fuera del rango');
+    if (mov.tipo === 'apertura' && !['mm', '°'].includes(mov.unidad)) p.push(`apertura sin unidad (mm o °): ${mov.unidad}`);
+    for (const r of mov.resaltar || []) if (mov.carga.includes(r)) p.push(`resaltado que ya carga: ${r}`);
+    if (mov.secundaria) {
+      const s2 = mov.secundaria;
+      if (!s2.piezas?.length || !s2.fuente) p.push('freno secundario sin piezas o sin fuente');
+      else if (!registro[s2.fuente]) p.push(`fuente fuera del registro: ${s2.fuente}`);
+      for (const l of s2.piezas || []) { if (!ligamentos.includes(l)) p.push(`freno secundario sin inserciones: ${l}`); if (mov.carga.includes(l)) p.push(`freno secundario que ya es principal: ${l}`); }
+    }
+    if (mov.lesion) {
+      const l = mov.lesion, pz = piezasLesion(l);
+      if ((l.pieza && l.piezas) || !pz.length) p.push('lesión con `pieza` y `piezas` a la vez, o sin ninguna');
+      for (const x of pz) if (!mov.carga.includes(x) && !(mov.resaltar || []).includes(x)) p.push(`lesión de algo que el test no carga: ${x}`);
+      if (!pz.some(x => mov.carga.includes(x))) p.push('lesión sin ninguna pieza que el test cargue');
+      if (!l.corto) p.push('lesión sin nombre corto');
+      if (l.valor !== undefined) {
+        if (!(mov.marcas || []).some(m => m.valor === l.valor)) p.push(`lesión con una cifra que no es una de sus marcas: ${l.valor}`);
+        if (!l.fuente || !l.texto || l.sinCifra) p.push('lesión con cifra sin fuente o sin texto');
+        else if (!registro[l.fuente]) p.push(`fuente fuera del registro: ${l.fuente}`);
+      } else if (!l.sinCifra) p.push('lesión sin cifra que no dice por qué (sinCifra)');
+    }
   }
   for (const [lig, c] of Object.entries(mov.ligamentos || {})) {
     if (!ligamentos.includes(lig)) p.push(`curva de un ligamento sin inserciones: ${lig}`);

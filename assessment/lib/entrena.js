@@ -71,7 +71,7 @@ export function datosRegion(region, CIF_TREES, HYPOTHESES) {
       clusters: Object.fromEntries(Object.entries(h.clusters || {}).map(([k, c]) => [k, { n: c.nombre, up: c.umbralPos, lp: c.lr_pos, un: c.umbralNeg, ln: c.lr_neg }])),
       tests: (h.tests || []).map((t, i) => {
         const p = pesoTest(h, t, i);
-        const x = { n: t.name, c: categoriaPeso(p), p, lp: t.lr_pos ?? '', ln: t.lr_neg ?? '', cl: t.cluster || '', crit: t.criterio || '', an: enlacesAnatomia(t) };
+        const x = { n: t.name, c: categoriaPeso(p), p, lp: t.lr_pos ?? '', ln: t.lr_neg ?? '', cl: t.cluster || '', crit: t.criterio || '', an: enlacesAnatomia(t), ak: t.anatomia || [], m3: t.mov3d || [] };
         x.pz = !motivoFueraPositivo(x); x.cj = criterioSinNombre(x);
         return x;
       }),
@@ -107,4 +107,41 @@ export function leerCodigo(regiones, txt) {
   const base = Math.floor(n / 64); if (semilla('v1-' + base) % 64 !== n % 64) return null;
   const r1 = Math.floor(base / 512), r2 = Math.floor(r1 / 1024), reg = regiones[Math.floor(r2 / 10000)];
   return reg ? { reg, codigo: String(r2 % 10000).padStart(4, '0'), bits: r1 % 1024, puntos: base % 512 } : null;
+}
+
+/* ---------- Enlaces fijos a una escena 3D (docs/catalogo-3d-rodilla.md) ---------- */
+// `#<región>/3d/<id>[?angulo=N]`: abre Explorar en 3D en el movimiento o test `id` de data/movimientos3d.js,
+// con el valor del deslizador (grados o mm, la unidad del movimiento) dentro de su rango. Sin valor, la
+// flexión a su referencia (0°) y un test al final de su recorrido, como termina «Ver el movimiento en 3D».
+// → null si el hash no es un enlace 3D; { region, id, movimiento?, valor?, aviso? } si lo es.
+export const URL_ENTRENA = 'https://physiodevapp.github.io/physiq/assessment/entrena.html';
+// `?lesion=1` (Patología en 3D): el test con su ligamento roto y, si tiene cifra con fuente, en ella (el ángulo, si se
+// da, dentro del rango de la rodilla lesionada). En una escena sin lesión se avisa y se abre sana.
+export function enlaceEscena3d(region, id, valor, { lesion = false } = {}) {
+  const q = [valor === undefined || valor === null ? '' : `angulo=${valor}`, lesion ? 'lesion=1' : ''].filter(Boolean).join('&');
+  return `${URL_ENTRENA}#${region}/3d/${id}${q ? '?' + q : ''}`;
+}
+// El rango del deslizador con la lesión (lib/movimiento3d.js, rangoTest; aquí sin importar el motor).
+const rangoEnlace = (mov, lesion) => lesion && typeof mov.lesion?.valor === 'number' ? [mov.rango[0], mov.lesion.valor] : mov.rango;
+export const unidadTxt = mov => !mov.unidad || mov.unidad === '°' ? '°' : ` ${mov.unidad}`;
+export function valorPorDefecto(mov) { return mov.tipo ? mov.rango[1] : mov.referencia; }
+export function leerEnlace3d(hash, MOVIMIENTOS_3D) {
+  const m = String(hash || '').replace(/^#/, '').match(/^([a-z_]+)\/3d\/([^?\s]*)(?:\?(.*))?$/);
+  if (!m) return null;
+  const [, region, idTxt, query = ''] = m;
+  const id = decodeURIComponent(idTxt);
+  const movs = MOVIMIENTOS_3D[region] || [];
+  const mov = movs.find(x => x.id === id);
+  if (!mov) return { region, id, aviso: movs.length ? `No hay ninguna escena «${id}»: se abre el visor sin movimiento.` : 'Esta región aún no tiene escenas 3D.' };
+  const qs = new URLSearchParams(query), par = qs.get('angulo'), lp = qs.get('lesion');
+  const pide = lp !== null && !['0', 'no', 'false'].includes(lp.trim().toLowerCase());
+  const lesion = pide && !!mov.lesion;
+  const avisoLesion = pide && !mov.lesion ? `${mov.nombre} no tiene lesión en 3D: se abre la rodilla sana.` : '';
+  const con = (r, aviso = '') => { const av = [aviso, avisoLesion].filter(Boolean).join(' '); return { region, id, movimiento: mov, ...r, ...(lesion ? { lesion: true } : {}), ...(av ? { aviso: av } : {}) }; };
+  const porDefecto = lesion && typeof mov.lesion.valor === 'number' ? mov.lesion.valor : valorPorDefecto(mov);
+  const n = par === null || par.trim() === '' ? NaN : Number(par.replace(',', '.'));
+  if (par !== null && !Number.isFinite(n)) return con({ valor: porDefecto }, `El ángulo «${par}» no es un número: se usa el de la escena.`);
+  if (!Number.isFinite(n)) return con({ valor: porDefecto });
+  const [a, b] = rangoEnlace(mov, lesion), valor = Math.min(b, Math.max(a, n));
+  return valor === n ? con({ valor }) : con({ valor }, `${mov.nombre}${lesion ? ` (${mov.lesion.corto})` : ''}: va de ${a} a ${b}${unidadTxt(mov)}; se queda en ${valor}${unidadTxt(mov)}.`);
 }
